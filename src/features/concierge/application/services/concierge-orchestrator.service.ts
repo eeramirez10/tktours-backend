@@ -1,3 +1,6 @@
+import { cancelPendingLeadNotifications } from '../../../whatsapp-notifications/notification-events.js';
+import { conversationalStyle } from '../../domain/conversation-style.js';
+import { travelOptions } from '../../domain/travel-options.js';
 import { inquiryProgress, nextInquiryStatus, recommendationCriteria } from '../../../inquiries/domain/services/inquiry-progress.js';
 import { resourceStayCompatibility } from '../../../resources/domain/resource-stay-compatibility.js';
 import { Prisma } from '@prisma/client';
@@ -230,6 +233,9 @@ export class ConciergeOrchestratorService {
       });
       await this.applyStayRecommendation(context, policyResult);
       const normalized = policyResult.structured;
+      const recent = context.conversation?.messages.filter((m) => m.direction === 'OUTBOUND').slice(-2).map((m) => m.text) ?? [];
+      normalized.replyText = conversationalStyle(normalized.replyText, recent);
+      if (policyResult.followUpText) policyResult.followUpText = conversationalStyle(policyResult.followUpText, [...recent, normalized.replyText]);
       if (normalized.nextStage === 'CLOSED' && context.interpretation?.intent !== 'CLOSE') normalized.nextStage = 'RECOMMEND';
       const mediaUrls = policyResult.outboundMediaUrls ?? (policyResult.outboundMediaUrl ? [policyResult.outboundMediaUrl] : []);
       if (mediaUrls.length) {
@@ -238,6 +244,7 @@ export class ConciergeOrchestratorService {
         // Never claim to have sent an attachment that has become ineligible during the turn.
         if (allowed.length !== mediaUrls.length) {
           policyResult.handoffConfirmed = false;
+          policyResult.followUpText = null;
           normalized.replyText = allowed.length
             ? 'Con gusto, te comparto los folletos que siguen vigentes. Un asesor de TKTours puede ayudarte con las otras opciones.'
             : 'Por el momento no tengo un folleto vigente para esas fechas. Con gusto, un asesor de TKTours te ayudará con las opciones actualizadas.';
@@ -275,6 +282,10 @@ export class ConciergeOrchestratorService {
         conversationId: params.conversationId,
         activeInquiryId: context.activeInquiry?.id ?? null,
         replyText: normalized.replyText,
+        followUpText: policyResult.followUpText,
+        incomingMessageId: params.incomingMessageId,
+        turnId: turn.id,
+        expectedField: policyResult.followUpText ? 'residenceCountry' : normalized.missingFields[0] ?? null,
         mediaUrl: policyResult.outboundMediaUrl ?? null,
         mediaUrls: policyResult.outboundMediaUrls ?? null,
         resourceDeliveries,
@@ -309,6 +320,7 @@ export class ConciergeOrchestratorService {
           lifecycle: { inquiryId: context.activeInquiry?.id ?? null, handoffConfirmed: policyResult.handoffConfirmed === true },
         },
         persistedConversation,
+        outboundMessages: persistedConversation.messages.filter((m) => m.direction === 'OUTBOUND' && m.metadata?.turnId === turn.id).sort((a, b) => Number(a.metadata?.sequence ?? 0) - Number(b.metadata?.sequence ?? 0)),
       };
     } catch (error) {
       // This turn never reached the transport; release only its unsent reservations.
@@ -454,7 +466,7 @@ export class ConciergeOrchestratorService {
     const extracted = conciergeMessageInterpretationSchema.parse(await this.toolExecutor.execute('interpret_message', {
       latestMessage: context.latestMessage.text,
       previousAssistantMessage: previousOutbound?.text ?? null,
-      expectedField: menuMatches ? 'destinationCity' : activeInquiry ? this.getEnforcedNextField(activeInquiry) : null,
+      expectedField: !this.hasContactName(context) ? 'contactName' : (context.conversation.messages.filter((m) => m.direction === 'OUTBOUND').at(-1)?.metadata?.expectedField as string | undefined) ?? (menuMatches ? 'destinationCity' : activeInquiry ? this.getEnforcedNextField(activeInquiry) : null),
       recentMessages: context.conversation.messages.slice(-20).map(({ direction, text }) => ({ direction, text })),
       inquirySnapshot: activeInquiry,
       availableCourseTypes: context.availableCourseTypes ?? await this.loadAvailableCourseTypes(),
@@ -618,6 +630,7 @@ export class ConciergeOrchestratorService {
       lastExplicitRestart: { incomingMessageId: context.latestMessage!.id, at: new Date().toISOString() },
     };
     const inquiry = await prisma.$transaction(async (tx) => {
+      await cancelPendingLeadNotifications(tx, conversation.id);
       await tx.inquiry.updateMany({ where: { conversationId: conversation.id, status: { not: 'CLOSED' } }, data: { status: 'CLOSED' } });
       const inquiry = await tx.inquiry.create({ data: { conversationId: conversation.id, contactId: conversation.contact?.id, status: 'OPEN' } });
       await tx.conversation.update({ where: { id: conversation.id }, data: { status: 'OPEN', currentStage: 'START', contextJson: nextContext as Prisma.InputJsonValue } });
@@ -816,6 +829,7 @@ export class ConciergeOrchestratorService {
     outboundMediaUrl?: string | null;
     outboundMediaUrls?: string[] | null;
     handoffConfirmed?: boolean;
+    followUpText?: string | null;
   }> {
     if (context.interpretation?.needsClarification) return {
       structured: { ...parsed, replyText: context.interpretation.clarificationQuestion?.trim() || '¿Puedes aclararme qué opción te interesa?',
@@ -831,6 +845,12 @@ export class ConciergeOrchestratorService {
       structured: { ...parsed, nextStage: 'ESCALATED', shouldRefreshRecommendations: false },
       trace: { strategy: 'none', details: { reason: 'waiting_for_advisor_continues' } },
     };
+    if (context.interpretation && !this.hasContactName(context) && (!this.findPreviousOutboundMessage(context) || context.conversation?.messages.filter((m) => m.direction === 'OUTBOUND').at(-1)?.metadata?.expectedField === 'contactName') && context.availableCourseTypes?.length !== 0 && !context.interpretation.isQuestion && !context.interpretation.changesTopic && !context.interpretation.requestsResource && parsed.replyIntent !== 'ANSWER_QUESTION') {
+      const first = !this.findPreviousOutboundMessage(context);
+      return { structured: { ...parsed, replyText: `${first ? '¡Holaaa! 👋😃 ¡Qué alegría darte la bienvenida a TKTours! 🌎✈️💙 Nos emociona acompañarte a descubrir nuevas experiencias, aprender y crear recuerdos increíbles. 🤩✨\n\n' : ''}¿Me compartes tu nombre completo para dirigirme a ti?`,
+        nextStage: 'START', missingFields: ['contactName'], shouldAskFollowUp: true, shouldRefreshRecommendations: false },
+        trace: { strategy: 'single_follow_up', details: { reason: 'initial_contact_name' } } };
+    }
     const detectedIntent = await this.detectIntentWithTool(context);
     const initialGreeting = detectedIntent === 'GREETING' && !context.restarted && !this.findPreviousOutboundMessage(context);
     const policySignals = await this.evaluatePolicySignalsWithTool(context);
@@ -840,14 +860,14 @@ export class ConciergeOrchestratorService {
       const offerings = context.availableCourseTypes ?? await this.loadAvailableCourseTypes();
       context = { ...context, availableCourseTypes: offerings };
       const family = requestedFamily ?? context.activeInquiry?.family?.key;
-      const initialUnknown = !family && detectedIntent === 'UNKNOWN' && !policySignals.menuWasShown;
+      const initialUnknown = !family && detectedIntent === 'UNKNOWN' && (!policySignals.menuWasShown || !!context.interpretation?.firstName);
       const asksForTypes = !family && (detectedIntent === 'ASK_AVAILABLE_PROGRAMS' || detectedIntent === 'REQUEST_QUOTE');
       if (initialGreeting || context.restarted || initialUnknown || asksForTypes || !offerings.length
         || (family && !offerings.some((offering) => offering.familyKey === family))) {
         const unavailable = detectedIntent !== 'GREETING' && Boolean(family);
         const contact = context.activeInquiry?.contact ?? context.conversation?.contact;
         const name = contact?.firstName?.trim();
-        const greeting = `¡Hola${name ? `, ${name}` : ''}! 👋😊 ¡Qué gusto recibirte en TKTours! 🌎✈️ Será un placer acompañarte a encontrar una experiencia para aprender, viajar y crear recuerdos increíbles. 💙`;
+        const greeting = `¡Hola${name ? `, ${name}` : ''}! 👋😃 ¡Qué alegría recibirte en TKTours! 🌎✈️💙 Nos emociona acompañarte a descubrir nuevas experiencias, aprender y crear recuerdos increíbles. 🤩✨`;
         const label = conciergeFamilies.find((item) => item.key === family)?.name ?? 'esa opción';
         const introduction = unavailable
           ? `Por el momento no tenemos opciones disponibles de ${label.toLowerCase()}. Con gusto, en TKTours puedo ayudarte con estas alternativas.`
@@ -908,8 +928,8 @@ export class ConciergeOrchestratorService {
     }
 
     if (this.isCampTariffQuestion(context)) {
-      return { structured: { ...parsed, replyText: await this.buildConfirmedTariffAnswer(context), missingFields: [], shouldAskFollowUp: false, shouldRefreshRecommendations: false },
-        trace: { strategy: 'none', details: { reason: 'confirmed_resource_tariff_answer' } }, contextPatch };
+      return { structured: { ...parsed, replyText: await this.buildConfirmedTariffAnswer(context), missingFields: !this.getResidenceCountryFromInquiry(context.activeInquiry) ? ['residenceCountry'] : [], shouldAskFollowUp: !this.getResidenceCountryFromInquiry(context.activeInquiry), shouldRefreshRecommendations: false },
+        trace: { strategy: 'none', details: { reason: 'confirmed_resource_tariff_answer' } }, contextPatch, followUpText: !this.getResidenceCountryFromInquiry(context.activeInquiry) ? await this.buildPromptDrivenFollowUp({ context, nextField: 'residenceCountry', fallbackReplyText: '¿En qué país vive actualmente el estudiante?' }) : null };
     }
 
     if (this.isCampPriceQuestion(context)) {
@@ -918,11 +938,12 @@ export class ConciergeOrchestratorService {
         structured: {
           ...parsed,
           replyText,
-          missingFields: [],
-          shouldAskFollowUp: false,
+          missingFields: !this.getResidenceCountryFromInquiry(context.activeInquiry) ? ['residenceCountry'] : [],
+          shouldAskFollowUp: !this.getResidenceCountryFromInquiry(context.activeInquiry),
           shouldRefreshRecommendations: false,
         },
         trace: { strategy: 'none', details: { reason: 'verified_camp_price_answer' } },
+        followUpText: !this.getResidenceCountryFromInquiry(context.activeInquiry) ? await this.buildPromptDrivenFollowUp({ context, nextField: 'residenceCountry', fallbackReplyText: '¿En qué país vive actualmente el estudiante?' }) : null,
         contextPatch,
       };
     }
@@ -1067,7 +1088,7 @@ export class ConciergeOrchestratorService {
       return {
         structured: {
           ...parsed,
-          replyText: followUp ? `${sendReply}\n${followUp}` : sendReply,
+          replyText: followUp && nextField !== 'residenceCountry' ? `${sendReply}\n${followUp}` : sendReply,
           shouldAskFollowUp: Boolean(followUp) && !accommodationNeedsConfirmation,
           nextStage: accommodationNeedsConfirmation ? 'ESCALATED' : followUp ? this.mapNextStageFromField(nextField!) : 'SEND_RESOURCE',
           missingFields: followUp && !accommodationNeedsConfirmation ? [nextField!] : [],
@@ -1083,6 +1104,7 @@ export class ConciergeOrchestratorService {
           },
         },
         contextPatch,
+        followUpText: nextField === 'residenceCountry' ? followUp : null,
         outboundMediaUrl: this.toAbsoluteMediaUrl(selectedCandidates[0]?.fileUrl ?? null),
         outboundMediaUrls: this.toAbsoluteMediaUrls(selectedCandidates.map((candidate) => candidate.fileUrl)),
       };
@@ -2206,10 +2228,11 @@ export class ConciergeOrchestratorService {
     const nextField = this.getEnforcedNextField(inquiry);
     const followUp = nextField ? await this.buildPromptDrivenFollowUp({ context, nextField, fallbackReplyText: '' }) : null;
     return {
-      structured: { ...parsed, replyText: `¡Perfecto! 😊📎 Te comparto los folletos disponibles para ${cityName}:\n${documents}${followUp ? `\n\n${followUp}` : ''}`,
+      structured: { ...parsed, replyText: `¡Claro! 😊📎 Te comparto los folletos disponibles para ${cityName}:\n${documents}${followUp && nextField !== 'residenceCountry' ? `\n\n${followUp}` : ''}`,
         missingFields: nextField ? [nextField] : [], shouldAskFollowUp: Boolean(followUp),
         nextStage: nextField ? this.mapNextStageFromField(nextField) : 'SEND_RESOURCE', shouldRefreshRecommendations: false },
       trace: { strategy: followUp ? 'single_follow_up' : 'none', details: { reason: 'city_brochures_sent', resourceIds: candidates.map((candidate) => candidate.resourceId) } },
+      followUpText: nextField === 'residenceCountry' ? followUp : null,
       outboundMediaUrls: mediaUrls, outboundMediaUrl: mediaUrls[0] ?? null,
       contextPatch: {
         cityResourceDelivery: { countryCode, familyKey, locationSlug, versionIds: candidates.map((candidate) => candidate.versionId) },
@@ -2251,11 +2274,12 @@ export class ConciergeOrchestratorService {
     if (matches.length) {
       const names = matches.map((item) => item.resourceTitle);
       const confirmation = matches.length === 1
-        ? `¡Perfecto! 😊 ${names[0]} se ajusta a las ${inquiry.weeks} semanas que buscas para iniciar en ${month}.`
-        : `¡Perfecto! 😊 Estas opciones se ajustan a las ${inquiry.weeks} semanas que buscas para iniciar en ${month}:\n${names.map((name) => `• ${name}`).join('\n')}`;
+        ? `¡Claro! 😊 ${names[0]} se ajusta a las ${inquiry.weeks} semanas que buscas para iniciar en ${month}.`
+        : `¡Claro! 😊 Estas opciones se ajustan a las ${inquiry.weeks} semanas que buscas para iniciar en ${month}:\n${names.map((name) => `• ${name}`).join('\n')}`;
       const followUp = nextField ? await this.buildPromptDrivenFollowUp({ context, nextField, fallbackReplyText: nextField === 'contactName' ? '¿Me compartes tu nombre completo?' : nextField === 'contactEmail' ? '¿Me compartes tu correo electrónico?' : result.structured.replyText }) : '';
       const handoff = !nextField && result.handoffConfirmed ? ' Con los datos capturados, un asesor de TKTours continuará con el seguimiento.' : '';
-      result.structured.replyText = `${confirmation} Las fechas exactas y el cupo los confirmará un asesor.${handoff}${followUp ? `\n\n${followUp}` : ''}`;
+      result.structured.replyText = `${confirmation} Las fechas exactas y el cupo los confirmará un asesor.${handoff}${followUp && nextField !== 'residenceCountry' ? `\n\n${followUp}` : ''}`;
+      result.followUpText = nextField === 'residenceCountry' ? followUp : null;
       result.structured.shouldAskFollowUp = Boolean(followUp);
       result.structured.missingFields = nextField ? [nextField] : [];
       const eligible = new Set(matches.map((item) => this.toAbsoluteMediaUrl(item.fileUrl)));
@@ -2884,6 +2908,7 @@ export class ConciergeOrchestratorService {
       return `${cleaned}\n${options}`;
     }
 
+    if (params.nextField === 'preferredStartMonth') return `${await this.buildTravelOptions(params.context, 'preferredStartMonth')}\n${params.replyText}`;
     if (params.nextField === 'weeks') {
       const options = await this.buildWeeksOptionsList(params.context);
       if (!options) return params.replyText;
@@ -2916,9 +2941,18 @@ export class ConciergeOrchestratorService {
     context: ConciergeTurnContext;
     fallbackReplyText: string;
   }): Promise<string> {
+    const fallbackQuestions: Record<string, string> = {
+      contactName: '¿Me compartes tu nombre completo para dirigirme a ti?', contactEmail: '¿Cuál es tu correo electrónico para dar seguimiento?',
+      residenceCountry: '¿En qué país vive actualmente el estudiante?', studentAge: '¿Qué edad tiene la persona que viajaría?',
+      preferredStartMonth: '¿En qué mes les gustaría iniciar?', weeks: '¿Cuántas semanas tienen en mente?',
+      country: '¿Qué destino tienes en mente?', family: '¿Qué tipo de experiencia te interesa?', program: '¿Qué programa te interesa?',
+      tripDays: '¿Cuántos días deseas que dure el viaje?',
+    };
+    const fallback = fallbackQuestions[params.nextField] ?? params.fallbackReplyText;
     const optionsText =
       params.nextField === 'country'
         ? await this.buildCountryOptionsList(params.context)
+        : params.nextField === 'preferredStartMonth' ? await this.buildTravelOptions(params.context, 'preferredStartMonth')
         : params.nextField === 'accommodation'
           ? await this.buildAccommodationOptionsList(params.context)
           : params.nextField === 'weeks'
@@ -2929,7 +2963,7 @@ export class ConciergeOrchestratorService {
 
     try {
       const instructions = [
-        'Eres un concierge comercial para TKTours.',
+        'Eres un concierge comercial para TKTours. No uses Perfecto como acuse. Varía entre Claro, Gracias, Muy bien y Con gusto; no es necesario introducir cada pregunta.',
         'Escribe una sola pregunta en español, cálida, amable y natural (1-2 frases).',
         'Puedes usar como máximo 1 emoji natural si ayuda a que suene más cercano.',
         'Debes pedir exactamente el campo expectedField y no mezclar otros campos.',
@@ -2944,10 +2978,10 @@ export class ConciergeOrchestratorService {
         'Ejemplos de estilo (no copiar literal):',
         '- country: "Con gusto 😊, para orientarte mejor, ¿qué país tienes en mente?"',
         '- country con requestMode=CIRCUITS: "Con gusto ✨, para orientarte mejor, ¿qué tipo de destino te interesa?"',
-        '- studentAge: "Perfecto 😊, para ubicar mejor la opción, ¿qué edad tiene la persona que viajaría?"',
+        '- studentAge: "Muy bien 😊, para ubicar mejor la opción, ¿qué edad tiene la persona que viajaría?"',
         '- residenceCountry: "Si te parece, ¿me confirmas en qué país vive actualmente el estudiante?"',
         '- residenceCountry con ciudad conocida: "Gracias 😊, ya tengo Monterrey como referencia. ¿Me confirmas en qué país vive actualmente?"',
-        '- tripDays: "Perfecto ✨, para buscar una opción que se ajuste mejor, ¿cuántos días deseas tu viaje?"',
+        '- tripDays: "Gracias ✨, para buscar una opción que se ajuste mejor, ¿cuántos días deseas tu viaje?"',
         '- family/program: "Con gusto, ¿qué tipo de programa te interesa?"',
         '- preferredStartMonth: "Para orientarte mejor, ¿en qué mes les gustaría iniciar?"',
         '- weeks: "Para buscar una opción adecuada, ¿cuántas semanas te interesaría que dure el programa? 😊"',
@@ -2958,6 +2992,7 @@ export class ConciergeOrchestratorService {
       const response = await this.responsesClient.createTextResponse({
         instructions,
         input: JSON.stringify({
+          firstName: params.context.activeInquiry?.contact?.firstName ?? params.context.conversation?.contact?.firstName ?? null,
           expectedField: params.nextField,
           conversationStage: params.context.conversation?.currentStage ?? null,
           activeNeed: params.context.activeInquiry?.family?.key ?? null,
@@ -2978,20 +3013,20 @@ export class ConciergeOrchestratorService {
 
       if (!candidate) {
         return this.withCatalogOptionsForFollowUp({
-          replyText: params.fallbackReplyText,
+          replyText: fallback,
           nextField: params.nextField,
           context: params.context,
         });
       }
 
-      if (params.nextField === 'weeks' && optionsText) {
+      if ((params.nextField === 'weeks' || params.nextField === 'preferredStartMonth') && optionsText) {
         return `${optionsText}\n${candidate}`.trim();
       }
 
       return `${candidate}${optionsText ? `\n${optionsText}` : ''}`.trim();
     } catch {
       return this.withCatalogOptionsForFollowUp({
-        replyText: params.fallbackReplyText,
+        replyText: fallback,
         nextField: params.nextField,
         context: params.context,
       });
@@ -3005,7 +3040,7 @@ export class ConciergeOrchestratorService {
     try {
       const contact = params.context.activeInquiry?.contact ?? params.context.conversation?.contact ?? null;
       const instructions = [
-        'Eres un concierge comercial para TKTours.',
+        'Eres un concierge comercial para TKTours. No uses Perfecto como acuse. Varía entre Claro, Gracias, Muy bien y Con gusto; no es necesario introducir cada pregunta.',
         'Escribe una confirmación breve, cálida y natural de pase a un asesor. La conversación sigue abierta.',
         'El cliente ya tiene datos de contacto guardados; NO pidas nombre ni correo.',
         'Confirma que la información quedó lista y que un asesor dará seguimiento más adelante.',
@@ -3125,44 +3160,14 @@ export class ConciergeOrchestratorService {
   }
 
   private async buildWeeksOptionsList(context: ConciergeTurnContext): Promise<string | null> {
-    const weeksResult = await this.toolExecutor.execute('list_weeks_options', {
-      countryCode: context.activeInquiry?.country?.code ?? undefined,
-      familyKey: context.activeInquiry?.family?.key ?? undefined,
-      programSlug: context.activeInquiry?.program?.slug ?? undefined,
-      locationSlug: context.activeInquiry?.location?.slug ?? undefined,
-      studentAge: context.activeInquiry?.studentAge ?? undefined,
-      targetMonth: context.activeInquiry?.preferredStartMonth ?? undefined,
-      targetYear: context.activeInquiry?.preferredStartYear ?? undefined,
-    });
+    return this.buildTravelOptions(context, 'weeks');
+  }
 
-    if (!weeksResult || typeof weeksResult !== 'object') {
-      return null;
-    }
-
-    const rows = (weeksResult as { basedOnResources?: Array<{ title: string; minWeeks: number | null; maxWeeks: number | null }> }).basedOnResources;
-    if (rows?.length) return rows.map((row) => {
-      const duration = row.minWeeks != null && row.maxWeeks != null
-        ? row.minWeeks === row.maxWeeks ? `${row.minWeeks} semanas` : `${row.minWeeks} a ${row.maxWeeks} semanas`
-        : 'duración por confirmar';
-      return `${row.title}: ${duration}.`;
-    }).join('\n');
-    const { minWeeks, maxWeeks } = weeksResult as { minWeeks?: unknown; maxWeeks?: unknown };
-    const minimum = typeof minWeeks === 'number' && Number.isFinite(minWeeks) && minWeeks > 0 ? minWeeks : null;
-    const maximum = typeof maxWeeks === 'number' && Number.isFinite(maxWeeks) && maxWeeks > 0 ? maxWeeks : null;
-
-    if (minimum == null && maximum == null) return null;
-
-    if (minimum != null && maximum != null && minimum === maximum) {
-      return `Duración disponible: ${minimum} ${minimum === 1 ? 'semana' : 'semanas'}.`;
-    }
-
-    if (minimum != null && maximum != null) {
-      return `Tenemos opciones de ${minimum} a ${maximum} semanas.`;
-    }
-
-    return minimum != null
-      ? `Tenemos programas desde ${minimum} ${minimum === 1 ? 'semana' : 'semanas'}.`
-      : `Tenemos programas de hasta ${maximum} semanas.`;
+  private async buildTravelOptions(context: ConciergeTurnContext, field: 'weeks' | 'preferredStartMonth'): Promise<string> {
+    const i = context.activeInquiry;
+    const result = await this.toolExecutor.execute('list_available_resources', { countryCode: i?.country?.code, familyKey: i?.family?.key, locationSlug: i?.location?.slug, programSlug: i?.program?.slug, studentAge: i?.studentAge ?? undefined, activeOnly: true, type: 'BROCHURE' }) as { resources?: Record<string, unknown>[] };
+    const resources = (result.resources ?? []).map((r) => this.toCampBrochureCandidate(r)).filter((r): r is CampBrochureCandidate => r !== null);
+    return travelOptions(resources, field, i?.preferredStartMonth ?? null, i?.weeks ?? null, i?.preferredStartYear ?? null);
   }
 
   private toAccommodationLabel(key: string, fallbackName: string | null): string {
@@ -3259,6 +3264,10 @@ export class ConciergeOrchestratorService {
     conversationId: string;
     activeInquiryId: string | null;
     replyText: string;
+    followUpText?: string | null;
+    incomingMessageId: string;
+    turnId: string;
+    expectedField: string | null;
     mediaUrl: string | null;
     mediaUrls: string[] | null;
     resourceDeliveries: Array<{ sendId: string; versionId: string; url: string }>;
@@ -3282,8 +3291,8 @@ export class ConciergeOrchestratorService {
       conversationId: params.conversationId, inquiryId: params.activeInquiryId, inquiryStatus: status,
       nextStage: nextStage as Parameters<PrismaConversationRepository['persistConciergeOutcome']>[0]['nextStage'],
       explicitlyClosed: params.explicitlyClosed, contextJson: nextContextJson,
-      replyText: params.replyText, mediaUrl: params.mediaUrl,
-      metadata: { source: 'concierge-orchestrator', mediaUrls: params.mediaUrls ?? [], resourceDeliveries: params.resourceDeliveries,
+      replyText: params.replyText, followUpText: params.followUpText, mediaUrl: params.mediaUrl,
+      metadata: { source: 'concierge-orchestrator', incomingMessageId: params.incomingMessageId, turnId: params.turnId, expectedField: params.expectedField, mediaUrls: params.mediaUrls ?? [], resourceDeliveries: params.resourceDeliveries,
         lifecycle: { inquiryId: params.activeInquiryId, handoffConfirmed: status === 'WAITING_HUMAN' && params.handoffConfirmed, at: new Date().toISOString() } },
     });
     if (params.activeInquiryId && params.shouldRefreshRecommendations) {

@@ -187,6 +187,7 @@ test('the complete greeting turn loads current offerings and persists only the v
   );
   await service.runTurn({ conversationId: 'conversation', incomingMessageId: 'incoming' });
   assert.match(modelInput, /availableCourseTypes/);
-  assert.match(persistedText, /1\) Campamentos/);
+  assert.match(persistedText, /nombre completo/);
+  assert.doesNotMatch(persistedText, /1\) Campamentos/);
   assert.doesNotMatch(persistedText, /Cursos de idiomas|Circuitos/);
 });

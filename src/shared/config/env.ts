@@ -23,6 +23,7 @@ export const envSchema = z.object({
   OPENAI_MODEL: nonEmptyString.default('gpt-5.6-luna'),
   OPENAI_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
   WHATSAPP_META_ACCESS_TOKEN: nonEmptyString,
+  WHATSAPP_META_WABA_ID: z.string().trim().regex(/^\d{5,25}$/).optional(),
   WHATSAPP_META_PHONE_NUMBER_ID: z.string().trim().regex(/^\d{5,25}$/, 'Must be a Meta WhatsApp phone number ID'),
   WHATSAPP_META_VERIFY_TOKEN: z.string().trim().min(24, 'Must contain at least 24 characters'),
   WHATSAPP_META_APP_SECRET: z.string().trim().regex(/^[a-fA-F0-9]{32}$/, 'Must be a Meta app secret'),

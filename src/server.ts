@@ -1,3 +1,4 @@
+import { NotificationDeliveryWorker } from './features/whatsapp-notifications/notification-delivery.service.js';
 import { WhatsAppInboxWorker } from './features/whatsapp/application/services/whatsapp-inbox-worker.service.js';
 import { createApp } from './app.js';
 import { conversationRealtimeHub } from './features/conversations/infrastructure/realtime/conversation-realtime-hub.js';
@@ -13,10 +14,13 @@ const server = app.listen(env.PORT, '0.0.0.0', () => {
 conversationRealtimeHub.attach(server);
 const inboxWorker = new WhatsAppInboxWorker();
 inboxWorker.start();
+const notificationWorker = new NotificationDeliveryWorker();
+notificationWorker.start();
 
 function shutdown(signal: NodeJS.Signals) {
   logger.info({ signal }, 'shutting down server');
   inboxWorker.stop();
+  notificationWorker.stop();
   conversationRealtimeHub.close();
 
   server.close((error) => {

@@ -1,3 +1,4 @@
+import { recordNotificationCallback } from '../../../whatsapp-notifications/notification-delivery.service.js';
 import { ResourceSendHistoryService } from '../../../resources/application/services/resource-send-history.service.js';
 import { Prisma } from '@prisma/client';
 
@@ -14,6 +15,7 @@ export type MetaWhatsAppStatusPayload = {
   timestamp: string;
   recipientId?: string;
   errors?: unknown[];
+  opaqueData?: string;
 };
 
 export class MetaWhatsAppStatusService {
@@ -22,6 +24,8 @@ export class MetaWhatsAppStatusService {
     if (!messageId) {
       return;
     }
+
+    if (await recordNotificationCallback(payload)) return;
 
     await new ResourceSendHistoryService().recordStatusCallback(messageId, payload.status);
 

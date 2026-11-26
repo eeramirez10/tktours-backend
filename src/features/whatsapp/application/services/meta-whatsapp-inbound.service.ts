@@ -1,3 +1,7 @@
+import { notificationProspectData } from '../../../whatsapp-notifications/notification-prospect.js';
+import { isNotificationTeamNumber } from '../../../whatsapp-notifications/notification-delivery.service.js';
+import { enqueueNotificationEvent } from '../../../whatsapp-notifications/notification-events.js';
+import type { ConversationMessageItem } from '../../../conversations/domain/types/conversation.types.js';
 import { KeyedTaskQueue } from '../../../../shared/application/keyed-task-queue.js';
 import { ValidationAppError } from '../../../../shared/domain/errors/app-error.js';
 import { ResourceSendHistoryService } from '../../../resources/application/services/resource-send-history.service.js';
@@ -28,6 +32,7 @@ const statusCallbackSchema = z.object({
   timestamp: z.string().trim().min(1),
   recipient_id: z.string().trim().min(1).optional(),
   errors: z.array(z.unknown()).optional(),
+  biz_opaque_callback_data: z.string().optional(),
 }).passthrough();
 
 const contactSchema = z.object({
@@ -118,6 +123,7 @@ export class MetaWhatsAppInboundService {
         timestamp: status.timestamp,
         recipientId: status.recipient_id,
         errors: status.errors,
+        opaqueData: status.biz_opaque_callback_data,
       });
     }
   }
@@ -132,6 +138,7 @@ export class MetaWhatsAppInboundService {
     phoneNumberId: string;
   }): Promise<void> {
     const waId = normalizeWhatsAppPhoneNumber(params.from);
+    if (await isNotificationTeamNumber(waId)) return;
     const contact = await prisma.contact.upsert({
       where: { waId },
       update: {},
@@ -160,7 +167,7 @@ export class MetaWhatsAppInboundService {
   }
 
   async processPersistedMessage(job: { conversationId: string; messageId: string; recipientWaId: string }): Promise<void> {
-    const conversation = await prisma.conversation.findUniqueOrThrow({ where: { id: job.conversationId }, select: { id: true, controlMode: true } });
+    const conversation = await prisma.conversation.findUniqueOrThrow({ where: { id: job.conversationId }, select: { id: true, controlMode: true, messages: { where: { direction: 'OUTBOUND', metadata: { path: ['incomingMessageId'], equals: job.messageId } }, orderBy: { createdAt: 'asc' } } } });
     if (conversation.controlMode === 'HUMAN') return;
     const inboundMessage = { id: job.messageId };
     const waId = job.recipientWaId;
@@ -170,9 +177,13 @@ export class MetaWhatsAppInboundService {
       messageId: inboundMessage.id,
     });
 
-    let turn;
+    let turn: { context: { activeInquiry: { id: string } | null }; modelResponse: { structured: { replyText: string } }; persistedConversation: { messages: ConversationMessageItem[] }; outboundMessages?: ConversationMessageItem[] };
+    const saved = (conversation.messages ?? []).map((m) => ({ ...m, metadata: m.metadata as Record<string, unknown> | null }));
     try {
-      turn = await this.concierge.runTurn({
+      if (saved.length) {
+        const lifecycle = saved[0].metadata?.lifecycle as { inquiryId?: string } | undefined;
+        turn = { context: { activeInquiry: lifecycle?.inquiryId ? { id: lifecycle.inquiryId } : null }, modelResponse: { structured: { replyText: saved[0].text } }, persistedConversation: { messages: saved }, outboundMessages: saved };
+      } else turn = await this.concierge.runTurn({
         conversationId: conversation.id,
         incomingMessageId: inboundMessage.id,
       });
@@ -186,15 +197,16 @@ export class MetaWhatsAppInboundService {
       throw error;
     }
 
-    const outboundMessage =
-      [...turn.persistedConversation.messages].reverse().find((message) => message.direction === 'OUTBOUND') ?? null;
+    const ordered = turn.outboundMessages?.length ? turn.outboundMessages : [...turn.persistedConversation.messages].reverse().filter((message) => message.direction === 'OUTBOUND').slice(0, 1);
+    const outboundMessage = ordered[0] ?? null;
+    const followUp = ordered[1] ?? null;
     conversationRealtimeHub.publish({
       type: 'concierge.replied',
       conversationId: conversation.id,
       ...(outboundMessage ? { messageId: outboundMessage.id } : {}),
     });
 
-    let replyText = turn.modelResponse.structured.replyText.trim();
+    let replyText = (outboundMessage?.text ?? turn.modelResponse.structured.replyText).trim();
     if (!replyText) {
       return;
     }
@@ -211,29 +223,45 @@ export class MetaWhatsAppInboundService {
         data: { text: replyText, mediaUrl: mediaUrls[0] ?? null },
       });
     }
+    if (followUp && mediaUrls.length !== requestedMediaUrls.length) await prisma.message.update({ where: { id: followUp.id }, data: { metadata: toNullableJsonInput({ ...followUp.metadata, metaStatus: 'SKIPPED' }) } });
     const deliveries = outboundMessage?.metadata?.resourceDeliveries;
     let textResult;
+    const alreadyAccepted = outboundMessage?.providerMessageId != null;
+    if (!alreadyAccepted && ['SENDING', 'UNKNOWN'].includes(String(outboundMessage?.metadata?.metaStatus))) throw new Error('Previous text transport outcome requires review');
     try {
-      textResult = await this.whatsAppClient.sendMessage({ to: waId, body: replyText });
+      if (outboundMessage && !alreadyAccepted) await prisma.message.update({ where: { id: outboundMessage.id }, data: { metadata: toNullableJsonInput({ ...outboundMessage.metadata, metaStatus: 'SENDING' }) } });
+      textResult = alreadyAccepted ? { messageId: outboundMessage!.providerMessageId, status: 'ACCEPTED' } : await this.whatsAppClient.sendMessage({ to: waId, body: replyText });
     } catch (error) {
+      if (outboundMessage) await prisma.message.update({ where: { id: outboundMessage.id }, data: { metadata: toNullableJsonInput({ ...outboundMessage.metadata, metaStatus: error instanceof ValidationAppError ? 'FAILED' : 'UNKNOWN' }) } });
       // The document requests have not started, regardless of the text request's outcome.
       if (Array.isArray(deliveries)) await Promise.all(deliveries.map(async (delivery: { sendId?: string }) => {
         if (typeof delivery.sendId === 'string') await new ResourceSendHistoryService().recordTransportResult(delivery.sendId, 'FAILED_TO_REQUEST', null);
       }));
       throw error;
     }
-    const mediaResults = await Promise.all(
-      mediaUrls.map(async (mediaUrl) => {
+    if (outboundMessage) await prisma.message.update({ where: { id: outboundMessage.id }, data: { providerMessageId: textResult.messageId, metadata: toNullableJsonInput({ ...outboundMessage.metadata, metaStatus: textResult.messageId ? 'ACCEPTED' : 'UNKNOWN' }) } });
+    if (!textResult.messageId) throw new Error('Text transport outcome requires review');
+    const previousMediaIds = outboundMessage?.metadata?.metaMediaMessageIds as Array<string | null> | undefined;
+    const previousMediaStatuses = outboundMessage?.metadata?.metaMediaStatuses as string[] | undefined;
+    const mediaResults: Array<{ messageId: string | null; status: string }> = [];
+    for (const [index, mediaUrl] of mediaUrls.entries()) {
+      let result: { messageId: string | null; status: string };
+      if (previousMediaIds?.[index] || (alreadyAccepted && previousMediaStatuses?.[index] !== 'FAILED_TO_REQUEST')) {
+        result = { messageId: previousMediaIds?.[index] ?? null, status: previousMediaStatuses?.[index] ?? 'UNKNOWN' };
+      } else {
+        if (outboundMessage) await prisma.message.update({ where: { id: outboundMessage.id }, data: { metadata: toNullableJsonInput({ ...outboundMessage.metadata,
+          metaStatus: 'ACCEPTED', metaMediaMessageIds: [...mediaResults.map((r) => r.messageId), null], metaMediaStatuses: [...mediaResults.map((r) => r.status), 'SENDING'] }) } });
         try {
-          return await this.whatsAppClient.sendMessage({ to: waId, mediaUrl, fileName: validatedDelivery.versions.find((version) => version.url === mediaUrl)?.fileName });
+          result = await this.whatsAppClient.sendMessage({ to: waId, mediaUrl, fileName: validatedDelivery.versions.find((version) => version.url === mediaUrl)?.fileName });
         } catch (error) {
           logger.error({ error, mediaUrl, messageId: outboundMessage?.id }, 'meta whatsapp document request failed');
-          const rejected = error instanceof ValidationAppError
-            && typeof (error.details as { status?: unknown } | undefined)?.status === 'number';
-          return { messageId: null, status: rejected ? 'FAILED_TO_REQUEST' : 'UNKNOWN' };
+          result = { messageId: null, status: error instanceof ValidationAppError ? 'FAILED_TO_REQUEST' : 'UNKNOWN' };
         }
-      }),
-    );
+      }
+      mediaResults.push(result);
+      if (outboundMessage) await prisma.message.update({ where: { id: outboundMessage.id }, data: { metadata: toNullableJsonInput({ ...outboundMessage.metadata,
+        metaStatus: 'ACCEPTED', metaMediaMessageIds: mediaResults.map((r) => r.messageId), metaMediaStatuses: mediaResults.map((r) => r.status) }) } });
+    }
 
     if (Array.isArray(deliveries)) {
       await Promise.all(deliveries.map(async (delivery: { sendId?: string; url?: string }) => {
@@ -266,6 +294,18 @@ export class MetaWhatsAppInboundService {
       },
     });
 
+    if (followUp && followUp.metadata?.metaStatus !== 'SKIPPED' && mediaUrls.length === requestedMediaUrls.length && !followUp.providerMessageId) {
+      const status = String(followUp.metadata?.metaStatus ?? 'PENDING');
+      if (['SENDING', 'UNKNOWN'].includes(status)) throw new Error('Previous follow-up transport outcome requires review');
+      await prisma.message.update({ where: { id: followUp.id }, data: { metadata: toNullableJsonInput({ ...followUp.metadata, metaStatus: 'SENDING' }) } });
+      try {
+        const result = await this.whatsAppClient.sendMessage({ to: waId, body: followUp.text });
+        await prisma.message.update({ where: { id: followUp.id }, data: { providerMessageId: result.messageId, metadata: toNullableJsonInput({ ...followUp.metadata, transport: 'meta-whatsapp-cloud', metaStatus: result.messageId ? result.status : 'UNKNOWN' }) } });
+      } catch (error) {
+        await prisma.message.update({ where: { id: followUp.id }, data: { metadata: toNullableJsonInput({ ...followUp.metadata, metaStatus: error instanceof ValidationAppError ? 'FAILED' : 'UNKNOWN' }) } });
+        throw error;
+      }
+    }
     conversationRealtimeHub.publish({
       type: 'conversation.updated',
       conversationId: conversation.id,
@@ -302,6 +342,7 @@ export class MetaWhatsAppInboundService {
         await tx.$queryRaw`SELECT "id" FROM "Contact" WHERE "id" = ${params.contactId}::uuid FOR UPDATE`;
         const duplicate = await tx.message.findUnique({ where: { providerMessageId: params.providerMessageId }, select: { id: true } });
         if (duplicate) return null;
+        const previousInbound = await tx.message.findFirst({ where: { direction: 'INBOUND', conversation: { contactId: params.contactId, channel: 'WHATSAPP' } }, select: { id: true } });
         const message = await tx.message.create({ data: {
           conversationId: params.conversationId, direction: 'INBOUND', text: params.text,
           providerMessageId: params.providerMessageId, metadata: toNullableJsonInput(params.metadata),
@@ -314,6 +355,13 @@ export class MetaWhatsAppInboundService {
             messageId: message.id, conversationId: params.conversationId, recipientWaId: params.recipientWaId,
           } });
           await tx.message.update({ where: { id: message.id }, data: { metadata: toNullableJsonInput({ ...params.metadata, inboxJobId: job.id.toString() }) } });
+        }
+        if (!previousInbound) {
+          const contact = await tx.contact.findUniqueOrThrow({ where: { id: params.contactId } });
+          const inquiry = await tx.inquiry.findFirst({ where: { conversationId: params.conversationId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            include: { country: true, family: true, location: true, program: true, accommodationType: true } });
+          const data = notificationProspectData(contact, inquiry, typeof params.metadata.profileName === 'string' ? params.metadata.profileName : null);
+          await enqueueNotificationEvent(tx, { key: `contact:${params.contactId}`, event: 'CONVERSATION_STARTED', conversationId: params.conversationId, ...data });
         }
         return message;
       });

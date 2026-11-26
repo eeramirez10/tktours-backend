@@ -1,3 +1,4 @@
+import { notificationSettingsRoutes } from '../../../../features/whatsapp-notifications/notification.routes.js';
 import { Router } from 'express';
 
 import { catalogRoutes } from '../../../../features/catalog/presentation/http/routes/catalog.routes.js';
@@ -27,3 +28,5 @@ apiRouter.use('/api', resourcesRoutes);
 apiRouter.use('/api', inquiriesRoutes);
 apiRouter.use('/api', conversationsRoutes);
 apiRouter.use('/api', conciergeRoutes);
+
+apiRouter.use('/api', notificationSettingsRoutes);

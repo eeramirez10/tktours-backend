@@ -58,7 +58,7 @@ test('an undecided date clears the previous recommendation and explicit follow-u
   assert.match(handoff.structured.replyText, /Conservamos tu preferencia/);
 });
 test('month and weeks supplied early produce a match before the remaining residence question', async () => {
-  const c = context(); c.activeInquiry.qualificationJson = {};
+  const c = context(); c.activeInquiry.qualificationJson = {}; c.activeInquiry.contact = { firstName: 'Alex', lastName: 'Meine' };
   const s = service();
   s.buildPromptDrivenFollowUp = async ({ nextField }: { nextField: string }) => {
     assert.equal(nextField, 'residenceCountry');
@@ -66,6 +66,7 @@ test('month and weeks supplied early produce a match before the remaining reside
   };
   const r = result(); await s.applyStayRecommendation(c, r);
   assert.match(r.structured.replyText, /Programa FLAP/);
-  assert.match(r.structured.replyText, /país vive/);
+  assert.doesNotMatch(r.structured.replyText, /país vive/);
+  assert.match(r.followUpText, /país vive/);
   assert.deepEqual(r.structured.missingFields, ['residenceCountry']);
 });

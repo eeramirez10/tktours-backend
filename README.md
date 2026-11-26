@@ -437,3 +437,60 @@ Si retomas este proyecto mañana, empieza por esto:
 3. revisa `src/features/concierge`
 4. revisa `src/features/resources`
 5. entiende que el objetivo principal es calificar leads y mandar recursos/cotizaciones correctas, no solo responder chat
+
+### Avisos internos de WhatsApp
+
+Configuración → Notificaciones de WhatsApp administra una lista global de destinatarios y sus eventos. El interruptor comienza apagado. Las plantillas deben registrarse en WhatsApp Manager con el idioma aprobado por Meta para cada plantilla y el texto exacto y los ejemplos que permite copiar el panel. El backend usa las mismas credenciales y el mismo número empresarial del concierge; `WHATSAPP_META_WABA_ID` agrega la consulta de aprobación de plantillas. Sin WABA se pueden guardar borradores.
+
+Antes de publicar, aplica `20261118000000_whatsapp_internal_notifications` con `pnpm exec prisma migrate deploy`, genera el cliente Prisma y despliega el backend antes del frontend. La migración es aditiva, inicia los avisos apagados y registra contactos/solicitudes históricos únicamente para deduplicación, sin crear envíos. En Settings guarda destinatarios activos y nombres de las plantillas; verifica ambas, envía una prueba explícita y espera que aparezca aceptada en el historial antes de activar. La activación vuelve a consultar Meta y afecta únicamente eventos futuros. Cambiar los nombres o el contenido de las plantillas exige otra prueba.
+
+El primer mensaje real entrante registra un solo evento por contacto, incluso con control humano. El pase confirmado del concierge o el cambio manual a `WAITING_HUMAN`, con captura completa y solicitud actual, registra un evento por solicitud. Las reconciliaciones no generan eventos. Las entregas se crean en la misma transacción y se reclaman con `FOR UPDATE SKIP LOCKED` en un worker separado de la bandeja del concierge, iniciado por el servidor. No hay recordatorios periódicos.
+
+Los rechazos HTTP transitorios explícitos de Meta se reintentan hasta tres intentos totales, después de uno y cinco minutos. Un timeout, respuesta ambigua o interrupción del worker queda como `UNKNOWN` (Requiere revisión), sin reenvío automático. Los callbacks pueden resolver ese estado usando el identificador de Meta o `biz_opaque_callback_data`; no retroceden de leído/entregado ante callbacks repetidos o desordenados. El historial muestra aceptación, entrega, lectura y errores separados del chat del prospecto. Tomar control humano, cerrar o sustituir una solicitud cancela sus avisos pendientes. Antes del envío se comprueba la configuración y el destinatario. Los destinatarios activos y sus identificadores normalizados devueltos por Meta se excluyen de la creación de prospectos.
+
+Rutas administrativas autenticadas:
+
+- `GET` / `PUT /api/settings/whatsapp-notifications`
+- `POST /api/settings/whatsapp-notifications/verify-templates`
+- `POST /api/settings/whatsapp-notifications/test` con `{ "recipientId": "uuid", "event": "CONVERSATION_STARTED" }` o `LEAD_PENDING`
+- `GET /api/settings/whatsapp-notifications/deliveries?page=1&status=UNKNOWN` (20 resultados por página)
+
+La prueba explícita se encola aun con el interruptor apagado y utiliza datos sintéticos, sin crear un prospecto. Las dos plantillas usan `{{1}}` para el nombre disponible (o WhatsApp) y `{{2}}` para un resumen de los datos capturados. El resumen incluye WhatsApp y, cuando estén disponibles, correo, destino/ciudad, programa, edad, inicio, duración, alojamiento y residencia. El primer contacto puede usar el nombre de perfil de WhatsApp mientras no haya un nombre registrado. Cada entrega guarda una instantánea del resumen al ocurrir el evento. No se envía la URL del sistema y Settings ya no requiere configurarla.
+
+Pruebas locales sin llamadas a Meta/OpenAI, en PostgreSQL desechable:
+
+```bash
+docker run --detach --rm --name tktours-notifications-test -e POSTGRES_PASSWORD=test-only -e POSTGRES_DB=tktours_notifications_test -p 127.0.0.1:55433:5432 postgres:17-alpine
+DATABASE_URL=postgresql://postgres:test-only@127.0.0.1:55433/tktours_notifications_test pnpm exec prisma migrate deploy
+LOG_LEVEL=silent DATABASE_URL=postgresql://postgres:test-only@127.0.0.1:55433/tktours_notifications_test pnpm test:notifications
+LOG_LEVEL=silent DATABASE_URL=postgresql://postgres:test-only@127.0.0.1:55433/tktours_notifications_test pnpm test:inbox
+docker stop tktours-notifications-test
+```
+
+La integración requiere una base local terminada en `_test`. `pnpm test` ejecuta además las validaciones de números, plantillas y transporte con dobles de Meta.
+
+
+El formato de avisos sin enlace requiere también la migración aditiva `20261123000000_whatsapp_notification_prospect_details`, que agrega `details`, conserva los campos históricos y cancela los trabajos pendientes del formato anterior. La migración deja los avisos apagados y borra la verificación anterior: registra o actualiza ambas plantillas con los textos de Settings, espera su aprobación, verifica y realiza otra prueba antes de activar. Los campos antiguos `panelUrl` y `link` se conservan en la base por compatibilidad histórica; la API de configuración y el envío actual ya no los utilizan. Aplica ambas migraciones antes de desplegar el backend y después el frontend.
+
+Plantillas actuales (dos parámetros de cuerpo; conversación iniciada en `es_MX` y lead pendiente en `en`):
+
+`tktours_aviso_conversacion_iniciada`
+
+```text
+👋 TKTours: nuevo prospecto por WhatsApp.
+Prospecto: {{1}}
+Información disponible: {{2}}
+Conversación iniciada.
+```
+
+`tktours_aviso_lead_pendiente`
+
+```text
+🔔 TKTours: nuevo lead pendiente de atención.
+Prospecto: {{1}}
+Información del prospecto: {{2}}
+Captura completa. En espera de asesor
+```
+
+
+La migración `20261126000000_whatsapp_notification_template_languages` agrega idioma independiente por plantilla y una instantánea del idioma por entrega. Los valores iniciales coinciden con las aprobaciones de la cuenta de TKTours: `tktours_aviso_conversacion_iniciada` usa `es_MX` y `tktours_aviso_lead_pendiente` usa `en` (inglés sin variante regional). El texto aprobado del segundo sigue en español y termina sin punto final; la vista previa conserva ese contenido exacto. En Configuración selecciona el idioma registrado en Meta para cada nombre. La verificación, las pruebas y el envío usan ese idioma, y cambiarlo invalida la verificación/prueba anterior. Después de aplicar la migración y desplegar, verifica ambas plantillas y envía una nueva prueba antes de activar los avisos. No se necesita el ID de la plantilla ni una variable de entorno adicional para sus idiomas.

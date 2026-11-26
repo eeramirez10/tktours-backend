@@ -39,6 +39,7 @@ export function inquiryProgress(inquiry: ProgressInquiry, recommendation?: unkno
       weeks: inquiry.weeks != null || q.weeksStatus === 'UNDECIDED', contactName: name, contactEmail: !!contact?.email?.trim() };
   const orderedKeys = inquiry.family?.key === 'CAMP' ? ['family', 'studentAge', 'country', 'residenceCountry', 'preferredStartMonth', 'weeks', 'contactName', 'contactEmail'] : Object.keys(fields);
   const missingFields = orderedKeys.filter((key) => !fields[key]);
+  if (missingFields.includes('contactName')) { missingFields.splice(missingFields.indexOf('contactName'), 1); missingFields.unshift('contactName'); }
   const r = recommendation as { criteria?: Record<string, unknown>; status?: string; resourceIds?: unknown[]; presentedAt?: string } | null;
   const criteria = recommendationCriteria(inquiry);
   const same = !!r?.criteria && Object.entries(criteria).every(([key, value]) => (r.criteria![key] ?? null) === value);

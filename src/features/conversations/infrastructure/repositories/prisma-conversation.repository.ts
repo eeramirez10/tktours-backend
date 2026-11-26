@@ -1,3 +1,4 @@
+import { cancelPendingLeadNotifications, enqueueLeadHandoff } from '../../../whatsapp-notifications/notification-events.js';
 import { env } from '../../../../shared/config/env.js';
 import { inquiryProgress } from '../../../inquiries/domain/services/inquiry-progress.js';
 import { Prisma } from '@prisma/client';
@@ -212,13 +213,21 @@ function mapListItem(record: ConversationRecord): ConversationListItem {
 export class PrismaConversationRepository implements ConversationRepository {
   async persistConciergeOutcome(input: PersistConciergeOutcomeInput): Promise<void> {
     await prisma.$transaction(async (tx) => {
+      const sentAt = new Date();
+      if (input.explicitlyClosed) await cancelPendingLeadNotifications(tx, input.conversationId);
+      const confirmedHandoff = (input.metadata.lifecycle as { handoffConfirmed?: boolean } | undefined)?.handoffConfirmed === true;
+      const previous = input.inquiryId && input.inquiryStatus === 'WAITING_HUMAN' && confirmedHandoff
+        ? await tx.inquiry.findUnique({ where: { id: input.inquiryId }, select: { status: true } }) : null;
       if (input.inquiryId && input.inquiryStatus) await tx.inquiry.update({ where: { id: input.inquiryId }, data: { status: input.inquiryStatus } });
-      await tx.message.create({ data: { conversationId: input.conversationId, direction: 'OUTBOUND', text: input.replyText,
-        mediaUrl: input.mediaUrl, metadata: input.metadata as Prisma.InputJsonValue } });
+      if (previous && previous.status !== 'WAITING_HUMAN' && input.inquiryId) await enqueueLeadHandoff(tx, input.inquiryId);
+      await tx.message.create({ data: { conversationId: input.conversationId, direction: 'OUTBOUND', text: input.replyText, createdAt: sentAt,
+        mediaUrl: input.mediaUrl, metadata: { ...input.metadata, sequence: 0 } as Prisma.InputJsonValue } });
+      if (input.followUpText) await tx.message.create({ data: { conversationId: input.conversationId, direction: 'OUTBOUND', text: input.followUpText, createdAt: new Date(sentAt.getTime() + 1),
+        metadata: { source: 'concierge-orchestrator', incomingMessageId: input.metadata.incomingMessageId, turnId: input.metadata.turnId, sequence: 1, expectedField: input.metadata.expectedField, mediaUrls: [] } as Prisma.InputJsonValue } });
       await tx.conversation.update({ where: { id: input.conversationId }, data: {
         ...(input.explicitlyClosed ? { status: 'CLOSED' } : {}),
         ...(input.nextStage ? { currentStage: input.nextStage } : {}),
-        contextJson: input.contextJson as Prisma.InputJsonValue, lastMessageAt: new Date(),
+        contextJson: input.contextJson as Prisma.InputJsonValue, lastMessageAt: new Date(sentAt.getTime() + (input.followUpText ? 1 : 0)),
       } });
     });
   }
@@ -313,19 +322,23 @@ export class PrismaConversationRepository implements ConversationRepository {
 
   async update(input: UpdateConversationInput): Promise<ConversationDetail> {
     try {
-      const conversation = await prisma.conversation.update({
-        where: { id: input.conversationId },
-        data: {
-          ...(input.status ? { status: input.status } : {}),
-          ...(input.currentStage ? { currentStage: input.currentStage } : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, 'contextJson') ? { contextJson: toNullableJsonInput(input.contextJson) } : {}),
-          ...(Object.prototype.hasOwnProperty.call(input, 'lastMessageAt')
-            ? { lastMessageAt: input.lastMessageAt ? new Date(input.lastMessageAt) : null }
-            : {}),
-        },
-        select: conversationSelect,
-      });
+      const conversation = await prisma.$transaction(async (tx) => {
+        const updated = await tx.conversation.update({
+          where: { id: input.conversationId },
+          data: {
+            ...(input.status ? { status: input.status } : {}),
+            ...(input.currentStage ? { currentStage: input.currentStage } : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, 'contextJson') ? { contextJson: toNullableJsonInput(input.contextJson) } : {}),
+            ...(Object.prototype.hasOwnProperty.call(input, 'lastMessageAt')
+              ? { lastMessageAt: input.lastMessageAt ? new Date(input.lastMessageAt) : null }
+              : {}),
+          },
+          select: conversationSelect,
+        });
 
+        if (input.status === 'CLOSED' || input.status === 'ARCHIVED') await cancelPendingLeadNotifications(tx, input.conversationId);
+        return updated;
+      });
       return mapConversation(conversation);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {

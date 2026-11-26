@@ -328,6 +328,7 @@ test('an intermediate customer question keeps the answer instead of forcing the 
     activeInquiry: {
       id: 'inquiry-1', family: { key: 'LANGUAGE_COURSE' }, country: { code: 'CH' },
       location: { slug: 'zurich' },
+      contact: { firstName: 'Alex', lastName: 'Meine' },
       studentAge: null, qualificationJson: {},
     },
   };

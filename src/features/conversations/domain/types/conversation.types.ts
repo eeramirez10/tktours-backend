@@ -141,6 +141,7 @@ export type ConversationFile = {
 export type PersistConciergeOutcomeInput = {
   conversationId: string; inquiryId: string | null; inquiryStatus: InquiryStatusKey | null;
   nextStage: ConversationStageKey | null; explicitlyClosed: boolean; contextJson: Record<string, unknown>;
+  followUpText?: string | null;
   replyText: string; mediaUrl: string | null; metadata: Record<string, unknown>;
 };
 export type ConversationDetail = ConversationListItem & {

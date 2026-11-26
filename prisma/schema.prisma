@@ -586,3 +586,69 @@ model WhatsAppInboundJob {
   @@index([status, id])
   @@index([conversationId, status, id])
 }
+
+// Internal notifications never create chat messages or prospect contacts.
+model WhatsAppNotificationSettings {
+  id                 String   @id @default("global")
+  enabled            Boolean  @default(false)
+  panelUrl           String   @default("")
+  startedTemplate    String   @default("tktours_aviso_conversacion_iniciada")
+  startedLanguage    String   @default("es_MX")
+  pendingTemplate    String   @default("tktours_aviso_lead_pendiente")
+  pendingLanguage    String   @default("en")
+  verifiedAt         DateTime?
+  verifiedSignature  String?
+  updatedAt          DateTime @updatedAt
+}
+
+model WhatsAppNotificationRecipient {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name       String
+  phone      String   @unique
+  enabled    Boolean  @default(true)
+  events     String[]
+  metaWaIds  String[] @default([])
+  deletedAt  DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  deliveries WhatsAppNotificationDelivery[]
+}
+
+model WhatsAppNotificationEvent {
+  key            String @id
+  event          String
+  conversationId String @db.Uuid
+  inquiryId      String? @db.Uuid
+  createdAt      DateTime @default(now())
+  deliveries     WhatsAppNotificationDelivery[]
+}
+
+model WhatsAppNotificationDelivery {
+  id                String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  eventKey          String
+  recipientId       String @db.Uuid
+  recipientName     String
+  phone             String
+  prospect          String
+  // Legacy field retained for historical deliveries; never sent by current templates.
+  link              String @default("")
+  details           String @default("")
+  template          String
+  language          String @default("es_MX")
+  configSignature   String
+  isTest            Boolean @default(false)
+  status            String @default("PENDING")
+  attempts          Int @default(0)
+  nextAttemptAt     DateTime @default(now())
+  lockedAt          DateTime?
+  providerMessageId String? @unique
+  error             String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  event             WhatsAppNotificationEvent @relation(fields: [eventKey], references: [key])
+  recipient         WhatsAppNotificationRecipient @relation(fields: [recipientId], references: [id])
+
+  @@unique([eventKey, recipientId])
+  @@index([status, nextAttemptAt])
+  @@index([createdAt, id])
+}

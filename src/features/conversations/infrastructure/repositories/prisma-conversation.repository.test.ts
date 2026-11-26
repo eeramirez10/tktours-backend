@@ -61,7 +61,7 @@ test('prospect filter uses only the latest request and preserves conversation fi
 test('handoff outcome writes inquiry, response evidence and conversation stage inside one transaction', async (t) => {
   const original = prisma.$transaction; const writes: any[] = [];
   t.after(() => { prisma.$transaction = original; });
-  prisma.$transaction = (async (callback: any) => callback({ inquiry: { update: async (args: any) => writes.push(['inquiry', args]) },
+  prisma.$transaction = (async (callback: any) => callback({ inquiry: { findUnique: async () => ({ status: 'WAITING_HUMAN' }), update: async (args: any) => writes.push(['inquiry', args]) },
     message: { create: async (args: any) => writes.push(['message', args]) }, conversation: { update: async (args: any) => writes.push(['conversation', args]) } })) as never;
   await new PrismaConversationRepository().persistConciergeOutcome({ conversationId: 'conversation', inquiryId: 'inquiry', inquiryStatus: 'WAITING_HUMAN',
     nextStage: 'ESCALATED', explicitlyClosed: false, contextJson: {}, replyText: 'Un asesor dará seguimiento.', mediaUrl: null,
@@ -70,4 +70,17 @@ test('handoff outcome writes inquiry, response evidence and conversation stage i
   assert.equal(writes[1][1].data.metadata.lifecycle.handoffConfirmed, true);
   assert.equal(writes[2][1].data.currentStage, 'ESCALATED'); assert.equal(writes[2][1].data.status, undefined);
   assert.equal(writes[2][1].data.controlMode, undefined);
+});
+
+test('separate residence question is persisted atomically after the summary with its pending field and no attachments', async (t) => {
+  const original = prisma.$transaction; const writes: any[] = [];
+  t.after(() => { prisma.$transaction = original; });
+  prisma.$transaction = (async (callback: any) => callback({ inquiry: { update: async () => {} },
+    message: { create: async ({ data }: any) => { writes.push(data); } }, conversation: { update: async () => {} } })) as never;
+  await new PrismaConversationRepository().persistConciergeOutcome({ conversationId: 'conversation', inquiryId: 'inquiry', inquiryStatus: 'QUALIFYING',
+    nextStage: 'QUALIFY_COUNTRY', explicitlyClosed: false, contextJson: {}, replyText: 'Folletos desde 985 CAD', followUpText: '¿En qué país vive?', mediaUrl: 'https://example.com/a.pdf',
+    metadata: { turnId: 'turn', incomingMessageId: 'incoming', expectedField: 'residenceCountry', mediaUrls: ['https://example.com/a.pdf'] } });
+  assert.equal(writes.length, 2); assert.ok(writes[0].createdAt < writes[1].createdAt);
+  assert.equal(writes[1].metadata.expectedField, 'residenceCountry'); assert.equal(writes[1].metadata.incomingMessageId, 'incoming');
+  assert.deepEqual(writes[1].metadata.mediaUrls, []); assert.equal(writes[1].mediaUrl, undefined);
 });

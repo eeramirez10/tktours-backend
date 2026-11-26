@@ -29,10 +29,11 @@ export class SetConversationControlModeUseCase {
         throw new ConflictAppError('Wait for the concierge response before taking control');
       }
 
-      await prisma.conversation.update({
-        where: { id: input.conversationId },
-        data: { controlMode: input.controlMode },
-        select: { id: true },
+      await prisma.$transaction(async (tx) => {
+        await tx.conversation.update({ where: { id: input.conversationId }, data: { controlMode: input.controlMode }, select: { id: true } });
+        if (input.controlMode === 'HUMAN') await tx.whatsAppNotificationDelivery.updateMany({ where: {
+          isTest: false, status: { in: ['PENDING', 'RETRY', 'PROCESSING'] }, event: { conversationId: input.conversationId, event: 'LEAD_PENDING' },
+        }, data: { status: 'CANCELLED', error: 'El equipo tomó control de la conversación.' } });
       });
 
       conversationRealtimeHub.publish({

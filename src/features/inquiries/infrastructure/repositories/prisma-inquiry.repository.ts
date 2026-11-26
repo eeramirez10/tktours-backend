@@ -1,3 +1,4 @@
+import { cancelPendingLeadNotifications, enqueueLeadHandoff } from '../../../whatsapp-notifications/notification-events.js';
 import { Prisma } from '@prisma/client';
 
 import { ConflictAppError, NotFoundAppError } from '../../../../shared/domain/errors/app-error.js';
@@ -195,6 +196,7 @@ export class PrismaInquiryRepository implements InquiryRepository {
       const contactId = await this.resolveOrCreateContact(tx, input);
       const conversationId = await this.resolveOrCreateConversation(tx, input, contactId);
 
+      await cancelPendingLeadNotifications(tx, conversationId);
       return tx.inquiry.create({
         data: {
           conversationId,
@@ -273,10 +275,12 @@ export class PrismaInquiryRepository implements InquiryRepository {
 
   async updateStatus(input: UpdateInquiryStatusInput): Promise<InquiryDetail> {
     try {
-      const updated = await prisma.inquiry.update({
-        where: { id: input.inquiryId },
-        data: { status: input.status },
-        select: inquirySelect,
+      const updated = await prisma.$transaction(async (tx) => {
+        const previous = await tx.inquiry.findUnique({ where: { id: input.inquiryId }, select: { status: true } });
+        const updated = await tx.inquiry.update({ where: { id: input.inquiryId }, data: { status: input.status }, select: inquirySelect });
+        if (input.status !== 'WAITING_HUMAN' && previous?.status === 'WAITING_HUMAN') await cancelPendingLeadNotifications(tx, updated.conversation.id, updated.id);
+        if (input.status === 'WAITING_HUMAN' && previous?.status !== 'WAITING_HUMAN') await enqueueLeadHandoff(tx, input.inquiryId);
+        return updated;
       });
       return mapInquiry(updated);
     } catch (error) {
